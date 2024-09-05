@@ -39,29 +39,31 @@ module fpnew_opgroup_multifmt_slice #(
   // Input signals
   input logic [NUM_OPERANDS-1:0][Width-1:0]       operands_i,
   input logic [NUM_FORMATS-1:0][NUM_OPERANDS-1:0] is_boxed_i,
-  input fpnew_pkg::roundmode_e                    rnd_mode_i,
-  input fpnew_pkg::operation_e                    op_i,
+  input                                           fpnew_pkg::roundmode_e rnd_mode_i,
+  input                                           fpnew_pkg::operation_e op_i,
   input logic                                     op_mod_i,
-  input fpnew_pkg::fp_format_e                    src_fmt_i,
-  input fpnew_pkg::fp_format_e                    dst_fmt_i,
-  input fpnew_pkg::int_format_e                   int_fmt_i,
+  input                                           fpnew_pkg::fp_format_e src_fmt_i,
+  input                                           fpnew_pkg::fp_format_e dst_fmt_i,
+  input                                           fpnew_pkg::int_format_e int_fmt_i,
   input logic                                     vectorial_op_i,
-  input TagType                                   tag_i,
-  input MaskType                                  simd_mask_i,
+  input                                           TagType tag_i,
+  input                                           MaskType simd_mask_i,
   // Input Handshake
-  input  logic                                    in_valid_i,
+  input logic                                     in_valid_i,
   output logic                                    in_ready_o,
-  input  logic                                    flush_i,
+  input logic                                     flush_i,
   // Output signals
   output logic [Width-1:0]                        result_o,
-  output fpnew_pkg::status_t                      status_o,
+  output                                          fpnew_pkg::status_t status_o,
   output logic                                    extension_bit_o,
-  output TagType                                  tag_o,
+  output                                          TagType tag_o,
   // Output handshake
   output logic                                    out_valid_o,
-  input  logic                                    out_ready_i,
+  input logic                                     out_ready_i,
   // Indication of valid data in flight
-  output logic                                    busy_o
+  output logic                                    busy_o,
+  // Early valid for external structural hazard generation
+  output logic                                    early_out_valid_o
 );
 
   if ((OpGroup == fpnew_pkg::DIVSQRT)) begin
@@ -117,6 +119,8 @@ or on 16b inputs producing 32b outputs");
   logic   [NUM_LANES-1:0]               lane_masks;
   logic   [NUM_LANES-1:0][AUX_BITS-1:0] lane_aux; // only the first one is actually used
   logic   [NUM_LANES-1:0]               lane_busy; // dito
+  logic   [NUM_LANES-1:0]               lane_early_out_valid;
+
 
   logic                result_is_vector, result_is_vsum, op_is_vsum;
   logic [FMT_BITS-1:0] result_fmt;
@@ -283,7 +287,8 @@ or on 16b inputs producing 32b outputs");
           .aux_o           ( lane_aux[lane]      ),
           .out_valid_o     ( out_valid           ),
           .out_ready_i     ( out_ready           ),
-          .busy_o          ( lane_busy[lane]     )
+          .busy_o          ( lane_busy[lane]     ),
+          .early_out_valid_o( lane_early_out_valid[lane] )
         );
       end else if (OpGroup == fpnew_pkg::DOTP) begin : lane_instance
         fpnew_sdotp_multi_wrapper #(
@@ -304,22 +309,24 @@ or on 16b inputs producing 32b outputs");
           .op_i,
           .op_mod_i,
           .src_fmt_i,
+          .src2_fmt_i       ( op_i == fpnew_pkg::ADDS ? src_fmt_i : dst_fmt_i ),
           .dst_fmt_i,
           .tag_i,
-          .mask_i          ( simd_mask_i[lane]   ),
-          .aux_i           ( aux_data            ),
-          .in_valid_i      ( in_valid            ),
-          .in_ready_o      ( lane_in_ready[lane] ),
+          .mask_i           ( simd_mask_i[lane]                               ),
+          .aux_i            ( aux_data                                        ),
+          .in_valid_i       ( in_valid                                        ),
+          .in_ready_o       ( lane_in_ready[lane]                             ),
           .flush_i,
-          .result_o        ( op_result           ),
-          .status_o        ( op_status           ),
-          .extension_bit_o ( lane_ext_bit[lane]  ),
-          .tag_o           ( lane_tags[lane]     ),
-          .mask_o          ( lane_masks[lane]    ),
-          .aux_o           ( lane_aux[lane]      ),
-          .out_valid_o     ( out_valid           ),
-          .out_ready_i     ( out_ready           ),
-          .busy_o          ( lane_busy[lane]     )
+          .result_o         ( op_result                                       ),
+          .status_o         ( op_status                                       ),
+          .extension_bit_o  ( lane_ext_bit[lane]                              ),
+          .tag_o            ( lane_tags[lane]                                 ),
+          .mask_o           ( lane_masks[lane]                                ),
+          .aux_o            ( lane_aux[lane]                                  ),
+          .out_valid_o      ( out_valid                                       ),
+          .out_ready_i      ( out_ready                                       ),
+          .busy_o           ( lane_busy[lane]                                 ),
+          .early_out_valid_o( lane_early_out_valid[lane]                      )
         );
       end else if (OpGroup == fpnew_pkg::DIVSQRT) begin : lane_instance
          if (DivSqrtSel == fpnew_pkg::TH32 && LANE_FORMATS[0] && (LANE_FORMATS[1:fpnew_pkg::NUM_FP_FORMATS-1] == '0)) begin : gen_th32_e906_divsqrt
@@ -337,10 +344,10 @@ or on 16b inputs producing 32b outputs");
             .rnd_mode_i      ( rnd_mode            ),
             .op_i,
             .tag_i,
-            .mask_i          ( simd_mask_i[lane]   ),
-            .aux_i           ( aux_data            ),
-            .in_valid_i      ( in_valid            ),
-            .in_ready_o      ( lane_in_ready[lane] ),
+            .mask_i           ( simd_mask_i[lane]   ),
+            .aux_i            ( aux_data            ),
+            .in_valid_i       ( in_valid            ),
+            .in_ready_o       ( lane_in_ready[lane] ),
             .flush_i,
             .result_o        ( op_result           ),
             .status_o        ( op_status           ),
@@ -350,7 +357,8 @@ or on 16b inputs producing 32b outputs");
             .aux_o           ( lane_aux[lane]      ),
             .out_valid_o     ( out_valid           ),
             .out_ready_i     ( out_ready           ),
-            .busy_o          ( lane_busy[lane]     )
+            .busy_o          ( lane_busy[lane]     ),
+            .early_out_valid_o( lane_early_out_valid[lane] )
           );
         end else if(DivSqrtSel == fpnew_pkg::THMULTI) begin : gen_thmulti_c910_divsqrt
           fpnew_divsqrt_th_64_multi #(
@@ -386,7 +394,8 @@ or on 16b inputs producing 32b outputs");
             .aux_o            ( lane_aux[lane]      ),
             .out_valid_o      ( out_valid           ),
             .out_ready_i      ( out_ready           ),
-            .busy_o           ( lane_busy[lane]     )
+            .busy_o           ( lane_busy[lane]     ),
+            .early_out_valid_o( lane_early_out_valid[lane] )
           );
         end else begin : gen_pulp_divsqrt
           fpnew_divsqrt_multi #(
@@ -422,9 +431,11 @@ or on 16b inputs producing 32b outputs");
             .aux_o            ( lane_aux[lane]      ),
             .out_valid_o      ( out_valid           ),
             .out_ready_i      ( out_ready           ),
-            .busy_o           ( lane_busy[lane]     )
+            .busy_o           ( lane_busy[lane]     ),
+            .early_out_valid_o( lane_early_out_valid[lane] )
           );
         end
+
       end else if (OpGroup == fpnew_pkg::NONCOMP) begin : lane_instance
 
       end else if (OpGroup == fpnew_pkg::CONV) begin : lane_instance
@@ -447,20 +458,21 @@ or on 16b inputs producing 32b outputs");
           .dst_fmt_i,
           .int_fmt_i,
           .tag_i,
-          .mask_i          ( simd_mask_i[lane]   ),
-          .aux_i           ( aux_data            ),
-          .in_valid_i      ( in_valid            ),
-          .in_ready_o      ( lane_in_ready[lane] ),
+          .mask_i           ( simd_mask_i[lane]   ),
+          .aux_i            ( aux_data            ),
+          .in_valid_i       ( in_valid            ),
+          .in_ready_o       ( lane_in_ready[lane] ),
           .flush_i,
-          .result_o        ( op_result           ),
-          .status_o        ( op_status           ),
-          .extension_bit_o ( lane_ext_bit[lane]  ),
-          .tag_o           ( lane_tags[lane]     ),
-          .mask_o          ( lane_masks[lane]    ),
-          .aux_o           ( lane_aux[lane]      ),
-          .out_valid_o     ( out_valid           ),
-          .out_ready_i     ( out_ready           ),
-          .busy_o          ( lane_busy[lane]     )
+          .result_o         ( op_result           ),
+          .status_o         ( op_status           ),
+          .extension_bit_o  ( lane_ext_bit[lane]  ),
+          .tag_o            ( lane_tags[lane]     ),
+          .mask_o           ( lane_masks[lane]    ),
+          .aux_o            ( lane_aux[lane]      ),
+          .out_valid_o      ( out_valid           ),
+          .out_ready_i      ( out_ready           ),
+          .busy_o           ( lane_busy[lane]     ),
+          .early_out_valid_o( lane_early_out_valid[lane] )
         );
       end // ADD OTHER OPTIONS HERE
 
@@ -649,6 +661,7 @@ or on 16b inputs producing 32b outputs");
   assign extension_bit_o = lane_ext_bit[0]; // don't care about upper ones
   assign tag_o           = lane_tags[0];    // don't care about upper ones
   assign busy_o          = (| lane_busy);
+  assign early_out_valid_o = |lane_early_out_valid;
 
   assign out_valid_o     = lane_out_valid[0]; // don't care about upper ones
 

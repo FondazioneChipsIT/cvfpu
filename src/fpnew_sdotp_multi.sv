@@ -57,43 +57,45 @@ module fpnew_sdotp_multi #(
   localparam int unsigned DST_WIDTH = fpnew_pkg::max_fp_width(DstDotpFpFmtConfig), // must be 2*SRC_WIDTH (expanding SDOTP)
   localparam int unsigned NUM_FORMATS = fpnew_pkg::NUM_FP_FORMATS
 ) (
-  input  logic                        clk_i,
-  input  logic                        rst_ni,
-  input  logic [33:0]                 sdotp_hart_id_i,
+  input logic                        clk_i,
+  input logic                        rst_ni,
+  input logic [33:0]                 sdotp_hart_id_i,
   // Input signals
   // op_a and op_c will contain useful bits in [SRC_WIDTH-1:0] for EXSDOTP, EXVSUM
   // op_a and op_c will contain useful bits in [DST_WIDTH-1:0] for VSUM (non-expanding)
   // op_b and op_d are neglected for non-expanding VSUM
-  input  logic [DST_WIDTH-1:0]        operand_a_i,
-  input  logic [SRC_WIDTH-1:0]        operand_b_i,
-  input  logic [DST_WIDTH-1:0]        operand_c_i,
-  input  logic [SRC_WIDTH-1:0]        operand_d_i,
-  input  logic [DST_WIDTH-1:0]        dst_operands_i, // accumulator
-  input  logic [NUM_FORMATS-1:0][4:0] is_boxed_i,     // 5 operands
-  input  fpnew_pkg::roundmode_e       rnd_mode_i,
-  input  fpnew_pkg::operation_e       op_i,
-  input  logic                        op_mod_i,
-  input  fpnew_pkg::fp_format_e       src_fmt_i, // format of op_a, op_b, op_c, op_d
-  input  fpnew_pkg::fp_format_e       dst_fmt_i, // format of the accumulator (op_e) and result
-  input  TagType                      tag_i,
-  input  logic                        mask_i,
-  input  AuxType                      aux_i,
+  input logic [DST_WIDTH-1:0]        operand_a_i,
+  input logic [SRC_WIDTH-1:0]        operand_b_i,
+  input logic [DST_WIDTH-1:0]        operand_c_i,
+  input logic [SRC_WIDTH-1:0]        operand_d_i,
+  input logic [DST_WIDTH-1:0]        dst_operands_i,                   // accumulator
+  input logic [NUM_FORMATS-1:0][4:0] is_boxed_i,                       // 5 operands
+  input                              fpnew_pkg::roundmode_e rnd_mode_i,
+  input                              fpnew_pkg::operation_e op_i,
+  input logic                        op_mod_i,
+  input                              fpnew_pkg::fp_format_e src_fmt_i, // format of op_a, op_b, op_c, op_d
+  input                              fpnew_pkg::fp_format_e dst_fmt_i, // format of the accumulator (op_e) and result
+  input                              TagType tag_i,
+  input logic                        mask_i,
+  input                              AuxType aux_i,
   // Input Handshake
-  input  logic                        in_valid_i,
-  output logic                        in_ready_o,
-  input  logic                        flush_i,
+  input logic                        in_valid_i,
+  output logic                       in_ready_o,
+  input logic                        flush_i,
   // Output signals
-  output logic [DST_WIDTH-1:0]        result_o,
-  output fpnew_pkg::status_t          status_o,
-  output logic                        extension_bit_o,
-  output TagType                      tag_o,
-  output logic                        mask_o,
-  output AuxType                      aux_o,
+  output logic [DST_WIDTH-1:0]       result_o,
+  output                             fpnew_pkg::status_t status_o,
+  output logic                       extension_bit_o,
+  output                             TagType tag_o,
+  output logic                       mask_o,
+  output                             AuxType aux_o,
   // Output handshake
-  output logic                        out_valid_o,
-  input  logic                        out_ready_i,
+  output logic                       out_valid_o,
+  input logic                        out_ready_i,
   // Indication of valid data in flight
-  output logic                        busy_o
+  output logic                       busy_o,
+  // Early valid for external structural hazard generation
+  output logic                       early_out_valid_o
 );
 
   // ----------
@@ -1441,4 +1443,18 @@ module fpnew_sdotp_multi #(
   assign aux_o           = out_pipe_aux_q[NUM_OUT_REGS];
   assign out_valid_o     = out_pipe_valid_q[NUM_OUT_REGS];
   assign busy_o          = (| {inp_pipe_valid_q, mid_pipe_valid_q, out_pipe_valid_q});
+
+  // Early valid_o signal. This is used for dispatching instructions for dual-issue processor.
+  if (NUM_OUT_REGS > 0) begin
+    assign early_out_valid_o = |{out_pipe_valid_q[NUM_OUT_REGS] & ~out_pipe_ready[NUM_OUT_REGS],
+      out_pipe_valid_q[NUM_OUT_REGS-1]};
+  end else if (NUM_MID_REGS > 0) begin
+    assign early_out_valid_o = |{mid_pipe_valid_q[NUM_MID_REGS] & ~mid_pipe_ready[NUM_OUT_REGS],
+      mid_pipe_valid_q[NUM_MID_REGS-1]};
+  end else if (NUM_INP_REGS > 0) begin
+    assign early_out_valid_o = |{inp_pipe_valid_q[NUM_INP_REGS] & ~inp_pipe_ready[NUM_INP_REGS],
+      inp_pipe_valid_q[NUM_INP_REGS-1]};
+  end else begin
+    assign early_out_valid_o = 1'b0;
+  end
 endmodule

@@ -39,30 +39,32 @@ module fpnew_sdotp_multi_wrapper #(
   // Input signals
   input logic [2:0][OPERAND_WIDTH-1:0] operands_i, // 3 operands
   input logic [NUM_FORMATS-1:0][2:0]   is_boxed_i, // 3 operands
-  input fpnew_pkg::roundmode_e         rnd_mode_i,
-  input fpnew_pkg::operation_e         op_i,
+  input                                fpnew_pkg::roundmode_e rnd_mode_i,
+  input                                fpnew_pkg::operation_e op_i,
   input logic                          op_mod_i,
-  input fpnew_pkg::fp_format_e         src_fmt_i,
-  input fpnew_pkg::fp_format_e         dst_fmt_i,
-  input TagType                        tag_i,
+  input                                fpnew_pkg::fp_format_e src_fmt_i,
+  input                                fpnew_pkg::fp_format_e dst_fmt_i,
+  input                                TagType tag_i,
   input logic                          mask_i,
-  input AuxType                        aux_i,
+  input                                AuxType aux_i,
   // Input Handshake
-  input  logic                         in_valid_i,
+  input logic                          in_valid_i,
   output logic                         in_ready_o,
-  input  logic                         flush_i,
+  input logic                          flush_i,
   // Output signals
   output logic [OPERAND_WIDTH-1:0]     result_o,
-  output fpnew_pkg::status_t           status_o,
+  output                               fpnew_pkg::status_t status_o,
   output logic                         extension_bit_o,
-  output TagType                       tag_o,
+  output                               TagType tag_o,
   output logic                         mask_o,
-  output AuxType                       aux_o,
+  output                               AuxType aux_o,
   // Output handshake
   output logic                         out_valid_o,
-  input  logic                         out_ready_i,
+  input logic                          out_ready_i,
   // Indication of valid data in flight
-  output logic                         busy_o
+  output logic                         busy_o,
+  // Early valid for external structural hazard generation
+  output logic                         early_out_valid_o
 );
 
   // ----------
@@ -179,7 +181,8 @@ module fpnew_sdotp_multi_wrapper #(
     .aux_o,
     .out_valid_o,
     .out_ready_i,
-    .busy_o
+    .busy_o,
+    .early_out_valid_o
   );
 
   if(OPERAND_WIDTH > DST_WIDTH) begin

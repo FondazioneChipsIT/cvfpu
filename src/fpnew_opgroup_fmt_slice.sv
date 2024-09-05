@@ -34,26 +34,28 @@ module fpnew_opgroup_fmt_slice #(
   // Input signals
   input logic [NUM_OPERANDS-1:0][Width-1:0] operands_i,
   input logic [NUM_OPERANDS-1:0]            is_boxed_i,
-  input fpnew_pkg::roundmode_e              rnd_mode_i,
-  input fpnew_pkg::operation_e              op_i,
+  input                                     fpnew_pkg::roundmode_e rnd_mode_i,
+  input                                     fpnew_pkg::operation_e op_i,
   input logic                               op_mod_i,
   input logic                               vectorial_op_i,
-  input TagType                             tag_i,
-  input MaskType                            simd_mask_i,
+  input                                     TagType tag_i,
+  input                                     MaskType simd_mask_i,
   // Input Handshake
-  input  logic                              in_valid_i,
+  input logic                               in_valid_i,
   output logic                              in_ready_o,
-  input  logic                              flush_i,
+  input logic                               flush_i,
   // Output signals
   output logic [Width-1:0]                  result_o,
-  output fpnew_pkg::status_t                status_o,
+  output                                    fpnew_pkg::status_t status_o,
   output logic                              extension_bit_o,
-  output TagType                            tag_o,
+  output                                    TagType tag_o,
   // Output handshake
   output logic                              out_valid_o,
-  input  logic                              out_ready_i,
+  input logic                               out_ready_i,
   // Indication of valid data in flight
-  output logic                              busy_o
+  output logic                              busy_o,
+  // Early valid for external structural hazard generation
+  output logic                              early_out_valid_o
 );
 
   localparam int unsigned FP_WIDTH  = fpnew_pkg::fp_width(FpFormat);
@@ -74,6 +76,7 @@ module fpnew_opgroup_fmt_slice #(
   logic                  [NUM_LANES-1:0] lane_masks;
   logic                  [NUM_LANES-1:0] lane_busy, lane_is_class; // dito
   logic    [NUM_LANES-1:0][AUX_BITS-1:0] lane_aux; // dito
+  logic                  [NUM_LANES-1:0] lane_early_out_valid;
 
   logic result_is_vector, result_is_class, result_is_cmp;
 
@@ -144,7 +147,8 @@ module fpnew_opgroup_fmt_slice #(
           .aux_o           ( lane_aux[lane]       ),
           .out_valid_o     ( out_valid            ),
           .out_ready_i     ( out_ready            ),
-          .busy_o          ( lane_busy[lane]      )
+          .busy_o          ( lane_busy[lane]      ),
+          .early_out_valid_o ( lane_early_out_valid[lane] )
         );
         assign lane_is_class[lane]   = 1'b0;
         assign lane_class_mask[lane] = fpnew_pkg::NEGINF;
@@ -209,7 +213,8 @@ module fpnew_opgroup_fmt_slice #(
           .aux_o           ( lane_aux[lane]        ),
           .out_valid_o     ( out_valid             ),
           .out_ready_i     ( out_ready             ),
-          .busy_o          ( lane_busy[lane]       )
+          .busy_o          ( lane_busy[lane]       ),
+          .early_out_valid_o ( lane_early_out_valid[lane] )
         );
       end // ADD OTHER OPTIONS HERE
 
@@ -298,6 +303,7 @@ module fpnew_opgroup_fmt_slice #(
   assign tag_o                                        = lane_tags[0];    // upper lanes unused
   assign busy_o                                       = (| lane_busy);
   assign out_valid_o                                  = lane_out_valid[0]; // upper lanes unused
+  assign early_out_valid_o                            = |lane_early_out_valid;
 
 
   // Collapse the lane status
