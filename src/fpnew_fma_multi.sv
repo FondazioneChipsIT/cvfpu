@@ -25,35 +25,39 @@ module fpnew_fma_multi #(
   localparam int unsigned WIDTH       = fpnew_pkg::max_fp_width(FpFmtConfig),
   localparam int unsigned NUM_FORMATS = fpnew_pkg::NUM_FP_FORMATS
 ) (
-  input  logic                        clk_i,
-  input  logic                        rst_ni,
+  input logic                        clk_i,
+  input logic                        rst_ni,
   // Input signals
-  input  logic [2:0][WIDTH-1:0]       operands_i, // 3 operands
-  input  logic [NUM_FORMATS-1:0][2:0] is_boxed_i, // 3 operands
-  input  fpnew_pkg::roundmode_e       rnd_mode_i,
-  input  fpnew_pkg::operation_e       op_i,
-  input  logic                        op_mod_i,
-  input  fpnew_pkg::fp_format_e       src_fmt_i, // format of the multiplicands
-  input  fpnew_pkg::fp_format_e       dst_fmt_i, // format of the addend and result
-  input  TagType                      tag_i,
-  input  logic                        mask_i,
-  input  AuxType                      aux_i,
+  input logic [2:0][WIDTH-1:0]       operands_i,                       // 3 operands
+  input logic [NUM_FORMATS-1:0][2:0] is_boxed_i,                       // 3 operands
+  input                              fpnew_pkg::roundmode_e rnd_mode_i,
+  input                              fpnew_pkg::operation_e op_i,
+  input logic                        op_mod_i,
+  input                              fpnew_pkg::fp_format_e src_fmt_i, // format of the multiplicands
+  input                              fpnew_pkg::fp_format_e dst_fmt_i, // format of the addend and result
+  input                              TagType tag_i,
+  input logic                        mask_i,
+  input                              AuxType aux_i,
   // Input Handshake
-  input  logic                        in_valid_i,
-  output logic                        in_ready_o,
-  input  logic                        flush_i,
+  input logic                        in_valid_i,
+  output logic                       in_ready_o,
+  input logic                        flush_i,
   // Output signals
-  output logic [WIDTH-1:0]            result_o,
-  output fpnew_pkg::status_t          status_o,
-  output logic                        extension_bit_o,
-  output TagType                      tag_o,
-  output logic                        mask_o,
-  output AuxType                      aux_o,
+  output logic [WIDTH-1:0]           result_o,
+  output                             fpnew_pkg::status_t status_o,
+  output logic                       extension_bit_o,
+  output                             TagType tag_o,
+  output logic                       mask_o,
+  output                             AuxType aux_o,
   // Output handshake
-  output logic                        out_valid_o,
-  input  logic                        out_ready_i,
+  output logic                       out_valid_o,
+  input logic                        out_ready_i,
   // Indication of valid data in flight
-  output logic                        busy_o
+  output logic                       busy_o,
+  // External register enable override
+  input logic [ExtRegEnaWidth-1:0]   reg_ena_i,
+  // Early valid for external structural hazard generation
+  output logic                       early_out_valid_o
 );
 
   // ----------
@@ -749,7 +753,9 @@ module fpnew_fma_multi #(
     if (FpFmtConfig[fmt]) begin : active_format
       always_comb begin : post_process
         // detect of / uf
-        fmt_uf_after_round[fmt] = rounded_abs[EXP_BITS+MAN_BITS-1:MAN_BITS] == '0; // denormal
+        fmt_uf_after_round[fmt] = (rounded_abs[EXP_BITS+MAN_BITS-1:MAN_BITS] == '0) // denormal
+        || ((pre_round_abs[EXP_BITS+MAN_BITS-1:MAN_BITS] == '0) && (rounded_abs[EXP_BITS+MAN_BITS-1:MAN_BITS] == 1) &&
+              ((round_sticky_bits != 2'b11) || (!sum_sticky_bits[MAN_BITS*2 + 4] && ((rnd_mode_q == fpnew_pkg::RNE) || (rnd_mode_q == fpnew_pkg::RMM)))));
         fmt_of_after_round[fmt] = rounded_abs[EXP_BITS+MAN_BITS-1:MAN_BITS] == '1; // inf exp.
 
         // Assemble regular result, nan box short ones.
@@ -842,4 +848,19 @@ module fpnew_fma_multi #(
   assign aux_o           = out_pipe_aux_q[NUM_OUT_REGS];
   assign out_valid_o     = out_pipe_valid_q[NUM_OUT_REGS];
   assign busy_o          = (| {inp_pipe_valid_q, mid_pipe_valid_q, out_pipe_valid_q});
+
+  // Early valid_o signal. This is used for dispatching instructions for dual-issue processor.
+  if (NUM_OUT_REGS > 0) begin
+    assign early_out_valid_o = |{out_pipe_valid_q[NUM_OUT_REGS] & ~out_pipe_ready[NUM_OUT_REGS],
+                                 out_pipe_valid_q[NUM_OUT_REGS-1]};
+  end else if (NUM_MID_REGS > 0) begin
+    assign early_out_valid_o = |{mid_pipe_valid_q[NUM_MID_REGS] & ~mid_pipe_ready[NUM_OUT_REGS],
+                                 mid_pipe_valid_q[NUM_MID_REGS-1]};
+  end else if (NUM_INP_REGS > 0) begin
+    assign early_out_valid_o = |{inp_pipe_valid_q[NUM_INP_REGS] & ~inp_pipe_ready[NUM_INP_REGS],
+                                 inp_pipe_valid_q[NUM_INP_REGS-1]};
+  end else begin
+    assign early_out_valid_o = 1'b0;
+  end
+
 endmodule
