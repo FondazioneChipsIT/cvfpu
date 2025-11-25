@@ -496,6 +496,7 @@ or on 16b inputs producing 32b outputs");
       assign local_result         = {(LANE_WIDTH){lane_ext_bit[0]}}; // sign-extend/nan box
       assign lane_status[lane]    = '0;
       assign lane_busy[lane]      = 1'b0;
+      assign lane_early_out_valid[lane] = 1'b0;
     end
 
     // Generate result packing depending on float format
