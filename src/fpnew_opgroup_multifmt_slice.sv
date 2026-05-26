@@ -126,15 +126,195 @@ or on 16b inputs producing 32b outputs");
   logic simd_synch_rdy, simd_synch_done;
   fpnew_pkg::roundmode_e rnd_mode;
 
+  // -----------------------
+  // VSUM Reduction FSM
+  // -----------------------
+
+  typedef enum logic [2:0] {
+    VS_IDLE,            // No reduction in flight
+    VS_FIRST_DONE,      // Wait for stage-1 results
+    VS_INJECT_STAGE2,   // Drive stage-2 inputs to active lanes
+    VS_WAIT_STAGE2,     // Wait for stage-2 results
+    VS_INJECT_STAGE3,   // Drive stage-3 inputs to lane 0 (3-stages only)
+    VS_WAIT_STAGE3,     // Wait for stage-3 result
+    VS_OUTPUT           // Present the final result externally
+  } vsum_state_e;
+
+  vsum_state_e vsum_state_q, vsum_state_d;
+
+  // Partial results: a,b for 2-stages; a,b,c,d for 3-stages
+  logic [Width-1:0] partial_a_q,  partial_a_d;
+  logic [Width-1:0] partial_b_q, partial_b_d;
+  logic [Width-1:0] partial_c_q,  partial_c_d;
+  logic [Width-1:0] partial_d_q,  partial_d_d;
+
+  logic [1:0] NrRedStages; // # of stages for VSUM reduction
+  logic vsum_fsm_trigger;
+
+  always_comb begin: vsum_stages_computation
+    unique case (src_fmt_i)
+      fpnew_pkg::FP32: begin
+        if (Width == 64)
+          NrRedStages = 2'b01; // single-stage reduction
+        else
+          NrRedStages = 2'b00; // VSUM not feasible
+      end
+      fpnew_pkg::FP16: begin
+        if (Width == 64)
+          NrRedStages = 2'b10; // 2-stages reduction
+        else
+          NrRedStages = 2'b01;
+      end
+      fpnew_pkg::FP8: begin
+        if (Width == 64)
+          NrRedStages = 2'b11; // 3-stages reduction
+        else
+          NrRedStages = 2'b10;
+      end
+      default:
+        NrRedStages = 2'b00;
+    endcase
+  end
+
+  assign vsum_fsm_trigger = (op_i == fpnew_pkg::VSUM) && (NUM_DOTP_LANES > 1) && (NrRedStages > 1);
+
+  // State register
+  `FF(vsum_state_q, vsum_state_d, VS_IDLE)
+
+  logic [1:0] NrRedStages_q; // Registered NrRedStages for stable FSM behavior across cycles
+  `FFL(NrRedStages_q, NrRedStages, in_valid_i && in_ready_o, '0)
+
+
+  logic stage1_lanes_done;
+  always_comb begin
+    if (NrRedStages_q == 2'd2)
+      stage1_lanes_done = lane_out_valid[0] && lane_out_valid[1];
+    else if (NrRedStages_q == 2'd3)
+      stage1_lanes_done = lane_out_valid[0] && lane_out_valid[1] && lane_out_valid[2] && lane_out_valid[3];
+    else
+      stage1_lanes_done = 1'b0;
+  end
+
+  logic stage2_lanes_done;
+  assign stage2_lanes_done = (NrRedStages_q == 2'd3) && lane_out_valid[0] && lane_out_valid[1];
+
+  logic capture_stage1, capture_stage2;
+  assign capture_stage1 = (vsum_state_q == VS_FIRST_DONE) && stage1_lanes_done;
+  assign capture_stage2 = (vsum_state_q == VS_WAIT_STAGE2) && stage2_lanes_done;
+
+  `FFL(partial_a_q, partial_a_d, capture_stage1 || capture_stage2, '0)
+  `FFL(partial_b_q, partial_b_d, capture_stage1 || capture_stage2, '0)
+  `FFL(partial_c_q, partial_c_d, capture_stage1, '0)
+  `FFL(partial_d_q, partial_d_d, capture_stage1, '0)
+
+  fpnew_pkg::fp_format_e  src_fmt_q;
+  `FFL(src_fmt_q, src_fmt_i, in_valid_i && in_ready_o, '0)
+
+  always_comb begin : capture_partials
+    partial_a_d = partial_a_q;
+    partial_b_d = partial_b_q;
+    partial_c_d = partial_c_q;
+    partial_d_d = partial_d_q;
+
+    if (capture_stage1) begin
+      if (src_fmt_q == fpnew_pkg::FP16) begin
+        partial_a_d = {{(Width-16){1'b1}}, fmt_slice_result[fpnew_pkg::FP16][15:0]};
+        partial_b_d = {{(Width-16){1'b1}}, fmt_slice_result[fpnew_pkg::FP16][31:16]};
+      end else begin // FP8
+        partial_a_d = {{(Width-8){1'b1}}, fmt_slice_result[fpnew_pkg::FP8][7:0]};
+        partial_b_d = {{(Width-8){1'b1}}, fmt_slice_result[fpnew_pkg::FP8][15:8]};
+        if (NrRedStages_q == 2'd3) begin
+          partial_c_d = {{(Width-8){1'b1}}, fmt_slice_result[fpnew_pkg::FP8][23:16]};
+          partial_d_d = {{(Width-8){1'b1}}, fmt_slice_result[fpnew_pkg::FP8][31:24]};
+        end
+      end
+    end
+
+    if (capture_stage2) begin
+      partial_a_d = {{(Width-8){1'b1}}, fmt_slice_result[fpnew_pkg::FP8][7:0]};
+      partial_b_d = {{(Width-8){1'b1}}, fmt_slice_result[fpnew_pkg::FP8][15:8]};
+    end
+  end
+
+  always_comb begin : vsum_fsm
+    vsum_state_d   = vsum_state_q;
+
+    unique case (vsum_state_q)
+      VS_IDLE: begin
+        if (in_valid_i && in_ready_o && vsum_fsm_trigger && !flush_i) begin
+          vsum_state_d = VS_FIRST_DONE;
+        end
+      end
+
+      VS_FIRST_DONE: begin
+        if (stage1_lanes_done) vsum_state_d = VS_INJECT_STAGE2;
+      end
+
+      VS_INJECT_STAGE2: begin
+        // Drive a new VSUM transaction into lanes
+		    // Stay here until lane 0 accepts it (ready of other lanes is concurrent)
+        if (lane_in_ready[0]) begin
+          vsum_state_d = VS_WAIT_STAGE2;
+        end
+      end
+
+      VS_WAIT_STAGE2: begin
+        if (NrRedStages_q == 2'd2) begin
+          // 2-stages: lane 0 result is the final output
+          if (lane_out_valid[0]) vsum_state_d = VS_OUTPUT;
+        end else begin
+          // 3-stages: need stage 3
+          if (stage2_lanes_done) vsum_state_d = VS_INJECT_STAGE3;
+        end
+      end
+
+      VS_INJECT_STAGE3: begin
+        // Drive a new VSUM transaction into lane 0
+		    // Stay here until lane 0 accepts it
+        if (lane_in_ready[0]) begin
+          vsum_state_d = VS_WAIT_STAGE3;
+        end               
+      end
+
+      VS_WAIT_STAGE3: begin
+        // Wait for lane 0 to finish the third reduction stage
+        if (lane_out_valid[0])
+          vsum_state_d = VS_OUTPUT;
+      end      
+
+      VS_OUTPUT: begin
+        // Present out_valid_o externally and wait for the consumer
+        if (out_ready_i) begin
+          vsum_state_d = VS_IDLE;
+        end
+      end
+
+      default: vsum_state_d = VS_IDLE;
+    endcase
+
+    if (flush_i) begin
+      vsum_state_d = VS_IDLE;
+    end
+  end
+
+  logic vsum_fsm_busy;
+  assign vsum_fsm_busy = (vsum_state_q != VS_IDLE);
+
+  logic vsum_in_reduction;
+  assign vsum_in_reduction = (vsum_state_q == VS_INJECT_STAGE2)
+                          || (vsum_state_q == VS_WAIT_STAGE2)
+                          || (vsum_state_q == VS_INJECT_STAGE3)
+                          || (vsum_state_q == VS_WAIT_STAGE3);
+
   // -----------
   // Input Side
   // -----------
   // RSR supported only on SDOTP module
   assign rnd_mode = (rnd_mode_i == fpnew_pkg::RSR) ? fpnew_pkg::RNE : rnd_mode_i;
 
-  assign in_ready_o   = lane_in_ready[0]; // Upstream ready is given by first lane
+  // don't accept new external transactions while the FSM is busy
+  assign in_ready_o = vsum_fsm_busy ? 1'b0 : lane_in_ready[0]; // Upstream ready is given by first lane
   assign vectorial_op = vectorial_op_i & EnableVectors; // only do vectorial stuff if enabled
-
   // Cast-and-Pack ops are encoded in operation and modifier
   assign dst_fmt_is_int = (OpGroup == fpnew_pkg::CONV) & (op_i == fpnew_pkg::F2I);
   assign dst_is_cpk     = (OpGroup == fpnew_pkg::CONV) & (op_i == fpnew_pkg::CPKAB ||
@@ -169,13 +349,32 @@ or on 16b inputs producing 32b outputs");
       is_boxed_2op[fmt] = is_boxed_i[fmt][1:0];
     end
   end
-
+  
+  // Signals to keep for all the stages of VSUM
+  fpnew_pkg::operation_e  op_q;
+  fpnew_pkg::fp_format_e  dst_fmt_q;
+  logic                   op_mod_q;
+  logic [NUM_FORMATS-1:0][NUM_OPERANDS-1:0] is_boxed_q;
+  fpnew_pkg::roundmode_e  rnd_mode_q;
+  TagType tag_q;
+  logic flush_q;
+  logic [AUX_BITS-1:0] aux_q;
+  
+  `FFL(op_q, op_i, in_valid_i && in_ready_o, '0)
+  `FFL(dst_fmt_q, dst_fmt_i, in_valid_i && in_ready_o, '0)
+  `FFL(op_mod_q, op_mod_i, in_valid_i && in_ready_o, '0)
+  `FFL(is_boxed_q, is_boxed_i, in_valid_i && in_ready_o, '0)
+  `FFL(rnd_mode_q, rnd_mode_i, in_valid_i && in_ready_o, '0)
+  `FFL(tag_q, tag_i, in_valid_i && in_ready_o, '0)
+  `FFL(flush_q, flush_i, in_valid_i && in_ready_o, '0)
+  `FFL(aux_q, aux_data, in_valid_i && in_ready_o, '0)
+  
   // ---------------
   // Generate Lanes
   // ---------------
   for (genvar lane = 0; lane < int'(NUM_LANES); lane++) begin : gen_num_lanes
     localparam int unsigned LANE = unsigned'(lane); // unsigned to please the linter
-    // Get a mask of active formats for this lane
+	  // Get a mask of active formats for this lane
     localparam fpnew_pkg::fmt_logic_t ACTIVE_FORMATS =
         fpnew_pkg::get_lane_formats(Width, FpFmtConfig, LANE);
     localparam fpnew_pkg::ifmt_logic_t ACTIVE_INT_FORMATS =
@@ -203,7 +402,7 @@ or on 16b inputs producing 32b outputs");
                                          (OpGroup == fpnew_pkg::DOTP) ? DOTP_WIDTH : MAX_WIDTH;
 
     logic [LANE_WIDTH-1:0] local_result; // lane-local results
-
+	
     // Generate instances only if needed, lane 0 always generated
     if ((lane == 0) || (EnableVectors & (!(OpGroup == fpnew_pkg::DOTP && (lane >= NUM_DOTP_LANES))
                                         && !(OpGroup == fpnew_pkg::DIVSQRT && (lane >= NUM_DIVSQRT_LANES))))) begin : active_lane
@@ -216,9 +415,150 @@ or on 16b inputs producing 32b outputs");
       logic lane_is_used;
       assign lane_is_used = (LANE_FORMATS[src_fmt_i] & ~is_up_cast) |
                             (LANE_FORMATS[dst_fmt_i] &  is_up_cast) | (OpGroup == fpnew_pkg::DIVSQRT);
-      assign in_valid = in_valid_i & ((lane == 0) | vectorial_op) & lane_is_used; // upper lanes only for vectors
+                            
+      // assign in_valid
+      logic in_valid_ext;
+      assign in_valid_ext = in_valid_i & ((lane == 0) | vectorial_op) & lane_is_used;
 
-      // Slice out the operands for this lane, upper bits are ignored in the unit
+      if (OpGroup == fpnew_pkg::DOTP && lane == 0 && (NUM_DOTP_LANES > 1)) begin
+        always_comb begin
+          unique case (vsum_state_q)
+            VS_IDLE         : in_valid = in_valid_ext;
+            VS_INJECT_STAGE2: in_valid = 1'b1;         // second pass
+            VS_INJECT_STAGE3: in_valid = 1'b1;
+            default:   in_valid = 1'b0;                // blocked during FSM
+          endcase
+        end
+      end else if (OpGroup == fpnew_pkg::DOTP && lane == 1 && (NUM_DOTP_LANES > 1)) begin
+        always_comb begin
+          unique case (vsum_state_q)
+            VS_IDLE         : in_valid = in_valid_ext;
+            // Lane 1 participates in stage 2 ONLY when 3-stages mode
+            VS_INJECT_STAGE2 : in_valid = (NrRedStages_q == 2'd3) ? 1'b1 : 1'b0;
+            default: in_valid = 1'b0;
+          endcase
+        end
+      end else if (OpGroup == fpnew_pkg::DOTP && lane >= 2 && (NUM_DOTP_LANES > 2)) begin
+        // Lane 2,3 only participate in stage 1 (3-stages mode)
+        assign in_valid = (vsum_state_q == VS_IDLE) ? in_valid_ext : 1'b0;
+      end else begin
+        assign in_valid = in_valid_ext;
+      end
+
+      // Operand muxing for lane 0 during VS_INJECT_STAGE2
+      logic [NUM_OPERANDS-1:0][LANE_WIDTH-1:0] inject_operands;
+      logic [NUM_OPERANDS-1:0][LANE_WIDTH-1:0] muxed_operands;
+      fpnew_pkg::operation_e  muxed_op;
+      fpnew_pkg::fp_format_e  muxed_src_fmt;
+      fpnew_pkg::fp_format_e  muxed_dst_fmt;
+      logic                   muxed_op_mod;
+      logic [NUM_FORMATS-1:0][NUM_OPERANDS-1:0] muxed_is_boxed;
+      fpnew_pkg::roundmode_e  muxed_rnd_mode;
+      TagType muxed_tag;
+      logic muxed_flush;
+      logic [AUX_BITS-1:0] muxed_aux;
+
+      logic mux_cond;
+      assign mux_cond = (NrRedStages_q == 2'd3) && ((vsum_state_q == VS_INJECT_STAGE2) || (vsum_state_q == VS_WAIT_STAGE2));
+
+      if (OpGroup == fpnew_pkg::DOTP && lane == 0 && (NUM_DOTP_LANES > 1)) begin
+        always_comb begin
+          inject_operands[0] = '1;
+          inject_operands[1] = '1;
+          inject_operands[2] = '0;
+
+          if (src_fmt_q == fpnew_pkg::FP16) begin
+            inject_operands[0][31:0] = {partial_b_q[15:0], partial_a_q[15:0]};
+            inject_operands[2] = {{(LANE_WIDTH-16){1'b1}}, 16'h0000};
+          end else begin // FP8
+            inject_operands[0][15:0] = {partial_b_q[7:0], partial_a_q[7:0]};
+            inject_operands[2] = {{(LANE_WIDTH-8){1'b1}}, 8'h00};
+          end
+
+          if (vsum_in_reduction) begin
+            muxed_op      = op_q;
+            muxed_src_fmt = src_fmt_q;
+            muxed_dst_fmt = dst_fmt_q;
+            muxed_op_mod  = op_mod_q;
+            muxed_is_boxed = is_boxed_q;
+            muxed_rnd_mode = rnd_mode_q;
+            muxed_tag = tag_q;
+            muxed_flush = flush_q;
+            muxed_aux = aux_q;
+          end else begin
+            muxed_op      = op_i;
+            muxed_src_fmt = src_fmt_i;
+            muxed_dst_fmt = dst_fmt_i;
+            muxed_op_mod  = op_mod_i;
+            muxed_is_boxed = is_boxed_i;
+            muxed_rnd_mode = rnd_mode_i;
+            muxed_tag = tag_i;
+            muxed_flush = flush_i;
+            muxed_aux = aux_data;
+          end
+          for (int unsigned i = 0; i < NUM_OPERANDS; i++) begin
+            if (vsum_in_reduction) begin
+              muxed_operands[i] = inject_operands[i];
+            end else begin
+              muxed_operands[i] = local_operands[i];
+            end
+          end
+        end
+      end else if (OpGroup == fpnew_pkg::DOTP && lane == 1 && (NUM_DOTP_LANES > 1)) begin
+        always_comb begin
+          inject_operands[0] = {{(LANE_WIDTH-16){1'b1}}, partial_d_q[7:0], partial_c_q[7:0]};
+          inject_operands[1] = '1;
+          inject_operands[2] = {{(LANE_WIDTH-8){1'b1}}, 8'h00};
+          
+          if (mux_cond) begin
+            muxed_op      = op_q;
+            muxed_src_fmt = src_fmt_q;
+            muxed_dst_fmt = dst_fmt_q;
+            muxed_op_mod  = op_mod_q;
+            muxed_is_boxed = is_boxed_q;
+            muxed_rnd_mode = rnd_mode_q;
+            muxed_tag = tag_q;
+            muxed_flush = flush_q;
+            muxed_aux = aux_q;
+          end else begin
+            muxed_op      = op_i;
+            muxed_src_fmt = src_fmt_i;
+            muxed_dst_fmt = dst_fmt_i;
+            muxed_op_mod  = op_mod_i;
+            muxed_is_boxed = is_boxed_i;
+            muxed_rnd_mode = rnd_mode_i;
+            muxed_tag = tag_i;
+            muxed_flush = flush_i;
+            muxed_aux = aux_data;
+          end
+
+          for (int unsigned i = 0; i < NUM_OPERANDS; i++) begin
+            if (mux_cond)
+              muxed_operands[i] = inject_operands[i];
+            else
+              muxed_operands[i] = local_operands[i];
+          end
+        end
+      end else begin
+        assign muxed_op      = op_i;
+        assign muxed_src_fmt = src_fmt_i;
+        assign muxed_dst_fmt = dst_fmt_i;
+        assign muxed_op_mod  = op_mod_i;
+        assign muxed_is_boxed = is_boxed_i;
+        assign muxed_rnd_mode = rnd_mode_i;
+        assign muxed_tag = tag_i;
+        assign muxed_flush = flush_i;
+        assign muxed_aux = aux_data;
+        
+        always_comb begin
+          for (int unsigned i = 0; i < NUM_OPERANDS; i++) begin
+            muxed_operands[i] = local_operands[i];
+            inject_operands[i] = '0;
+          end
+        end
+      end
+
+      // Operand preparation
       always_comb begin : prepare_input
         for (int unsigned i = 0; i < NUM_OPERANDS; i++) begin
           local_operands[i] = operands_i[i] >> LANE*fpnew_pkg::fp_width(src_fmt_i);
@@ -234,16 +574,16 @@ or on 16b inputs producing 32b outputs");
           end
         end else if (OpGroup == fpnew_pkg::CONV) begin // override operand 0 for some conversions
           // Source is an integer
-          if (op_i == fpnew_pkg::I2F) begin
+		  if (op_i == fpnew_pkg::I2F) begin
             local_operands[0] = operands_i[0] >> LANE*fpnew_pkg::int_width(int_fmt_i);
           // vectorial F2F up casts
-          end else if (op_i == fpnew_pkg::F2F) begin
+		  end else if (op_i == fpnew_pkg::F2F) begin
             if (vectorial_op && op_mod_i && is_up_cast) begin // up cast with upper half
               local_operands[0] = operands_i[0] >> LANE*fpnew_pkg::fp_width(src_fmt_i) +
                                                    MAX_FP_WIDTH/2;
             end
           // CPK
-          end else if (dst_is_cpk) begin
+		  end else if (dst_is_cpk) begin
             if (lane == 1) begin
               local_operands[0] = operands_i[1];
             end
@@ -298,19 +638,19 @@ or on 16b inputs producing 32b outputs");
           .clk_i,
           .rst_ni,
           .sdotp_hart_id_i ( {hart_id_i, 2'b00} + lane ),
-          .operands_i      ( local_operands[2:0] ), // 3 operands
-          .is_boxed_i,
-          .rnd_mode_i,
-          .op_i,
-          .op_mod_i,
-          .src_fmt_i,
-          .dst_fmt_i,
-          .tag_i,
+          .operands_i      ( muxed_operands[2:0] ),
+          .is_boxed_i      ( muxed_is_boxed      ),
+          .rnd_mode_i      ( muxed_rnd_mode      ),
+          .op_i            (muxed_op             ),
+          .op_mod_i        (muxed_op_mod         ),
+          .src_fmt_i       (muxed_src_fmt        ),
+          .dst_fmt_i       (muxed_dst_fmt        ),
+          .tag_i           (muxed_tag            ),
           .mask_i          ( simd_mask_i[lane]   ),
-          .aux_i           ( aux_data            ),
+          .aux_i           ( muxed_aux           ),
           .in_valid_i      ( in_valid            ),
           .in_ready_o      ( lane_in_ready[lane] ),
-          .flush_i,
+          .flush_i         ( muxed_flush         ),
           .result_o        ( op_result           ),
           .status_o        ( op_status           ),
           .extension_bit_o ( lane_ext_bit[lane]  ),
@@ -324,19 +664,19 @@ or on 16b inputs producing 32b outputs");
       end else if (OpGroup == fpnew_pkg::DIVSQRT) begin : lane_instance
          if (DivSqrtSel == fpnew_pkg::TH32 && LANE_FORMATS[0] && (LANE_FORMATS[1:fpnew_pkg::NUM_FP_FORMATS-1] == '0)) begin : gen_th32_e906_divsqrt
           // The T-head-based DivSqrt unit is supported only in FP32-only configurations
-          fpnew_divsqrt_th_32 #(
+		  fpnew_divsqrt_th_32 #(
             .NumPipeRegs ( NumPipeRegs          ),
             .PipeConfig  ( PipeConfig           ),
             .TagType     ( TagType              ),
             .AuxType     ( logic [AUX_BITS-1:0] )
           ) i_fpnew_divsqrt_multi_th (
             .clk_i,
-            .rst_ni,
+			.rst_ni,
             .operands_i      ( local_operands[1:0] ), // 2 operands
             .is_boxed_i      ( is_boxed_2op        ), // 2 operands
             .rnd_mode_i      ( rnd_mode            ),
             .op_i,
-            .tag_i,
+			.tag_i,
             .mask_i          ( simd_mask_i[lane]   ),
             .aux_i           ( aux_data            ),
             .in_valid_i      ( in_valid            ),
@@ -465,7 +805,42 @@ or on 16b inputs producing 32b outputs");
       end // ADD OTHER OPTIONS HERE
 
       // Handshakes are only done if the lane is actually used
-      assign out_ready            = out_ready_i & ((lane == 0) | result_is_vector);
+      logic out_ready_ext;
+      assign out_ready_ext = out_ready_i & ((lane == 0) | result_is_vector);
+
+      if (OpGroup == fpnew_pkg::DOTP && lane == 0 && (NUM_DOTP_LANES > 1)) begin
+        always_comb begin
+          unique case (vsum_state_q)
+            VS_IDLE:          out_ready = out_ready_ext;
+            VS_FIRST_DONE:    out_ready = 1'b1;
+            VS_INJECT_STAGE2: out_ready = 1'b0;
+            VS_WAIT_STAGE2:   out_ready = (NrRedStages_q == 2'b11) ? 1'b1 : 1'b0; // 3-stages: drain stage-2 internally
+                                                                                  // 2-stages: hold result for VS_OUTPUT
+            VS_INJECT_STAGE3 : out_ready = 1'b0;
+            VS_WAIT_STAGE3   : out_ready = 1'b0;  // hold for VS_OUTPUT
+            VS_OUTPUT        : out_ready = out_ready_i;
+            default          : out_ready = out_ready_ext;
+          endcase
+        end
+      end else if (OpGroup == fpnew_pkg::DOTP && lane == 1 && (NUM_DOTP_LANES > 1)) begin
+        always_comb begin
+          unique case (vsum_state_q)
+            VS_FIRST_DONE    : out_ready = 1'b1;
+            VS_WAIT_STAGE2   : out_ready = (NrRedStages_q == 2'b11) ? 1'b1 : 1'b0;
+            default          : out_ready = 1'b0;
+          endcase
+        end
+      end else if (OpGroup == fpnew_pkg::DOTP && lane >= 2 && (NUM_DOTP_LANES > 2)) begin
+        always_comb begin
+          unique case (vsum_state_q)
+            VS_FIRST_DONE : out_ready = 1'b1;
+            default       : out_ready = 1'b0;
+          endcase
+        end
+      end else begin
+        assign out_ready = out_ready_ext;
+      end
+
       assign lane_out_valid[lane] = out_valid & ((lane == 0) | result_is_vector);
 
       // Properly NaN-box or sign-extend the slice result if not in use
@@ -486,7 +861,7 @@ or on 16b inputs producing 32b outputs");
       assign lane_status[lane]    = '0;
       assign lane_busy[lane]      = 1'b0;
     end
-
+	
     // Generate result packing depending on float format
     for (genvar fmt = 0; fmt < NUM_FORMATS; fmt++) begin : pack_fp_result
       // Set up some constants
@@ -641,16 +1016,35 @@ or on 16b inputs producing 32b outputs");
   // ------------
   assign {result_is_cpk, result_fmt_is_int, result_is_vector, result_fmt, result_is_vsum} = lane_aux[0];
 
-  assign result_o = result_fmt_is_int ? ifmt_slice_result[result_fmt]                   :
-                    result_is_cpk     ? fmt_conv_cpk_result[result_fmt][result_vec_op]  :
-                    (result_is_vsum  && (Width == 64)) ? {{(Width/2){1'b1}}, {fmt_slice_result[result_fmt][Width/2-1:0]}} :
-                                        fmt_slice_result[result_fmt];
+  always_comb begin : result_mux
+    if (result_fmt_is_int) begin
+      result_o = ifmt_slice_result[result_fmt];
+    end else if (result_is_cpk) begin
+      result_o = fmt_conv_cpk_result[result_fmt][result_vec_op];
+    end else if (result_is_vsum && (Width == 64)) begin
+      // VSUM scalar result: keep only lower FP slot, NaN-box rest
+      result_o = {{(Width/2){1'b1}}, fmt_slice_result[result_fmt][Width/2-1:0]};
+    end else begin
+      result_o = fmt_slice_result[result_fmt];
+    end
+  end
+
+  always_comb begin : out_valid_mux
+    if ((OpGroup == fpnew_pkg::DOTP) && (NUM_DOTP_LANES > 1)) begin
+      unique case (vsum_state_q)
+        VS_IDLE:        out_valid_o = lane_out_valid[0];
+        VS_OUTPUT:      out_valid_o = lane_out_valid[0];
+        default:        out_valid_o = 1'b0;
+      endcase
+    end else begin
+      out_valid_o = lane_out_valid[0];
+    end
+  end
+
+  assign busy_o = (| lane_busy) | vsum_fsm_busy;
 
   assign extension_bit_o = lane_ext_bit[0]; // don't care about upper ones
   assign tag_o           = lane_tags[0];    // don't care about upper ones
-  assign busy_o          = (| lane_busy);
-
-  assign out_valid_o     = lane_out_valid[0]; // don't care about upper ones
 
   // Collapse the status
   always_comb begin : output_processing
